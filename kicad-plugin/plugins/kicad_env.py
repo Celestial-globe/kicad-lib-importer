@@ -155,3 +155,17 @@ def to_kicad_path(path, project_dir=None, variables=None, use_kiprjmod=True, use
             rest = _rel(path, best[1])
             return "${%s}" % best[0] + ("/" + rest if rest else "")
     return _norm(path)
+
+
+def expand_kicad_path(uri, project_dir=None, variables=None):
+    """${VAR} を実際のパスに置き換える（同じ場所かどうかの比較用）。分からない変数はそのまま残す。"""
+    known = dict(os.environ)
+    known.update(variables or {})
+    if project_dir:
+        known["KIPRJMOD"] = project_dir
+    for _ in range(5):  # 変数の中の変数
+        new = re.sub(r"\$[{(]([^})]+)[})]", lambda m: known.get(m.group(1), m.group(0)), uri)
+        if new == uri:
+            break
+        uri = new
+    return uri

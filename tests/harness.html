@@ -48,5 +48,55 @@ window.runTest = async (opts) => {
   }, { dest: await mkDest(), tableDir: project, tableTexts }, (m, l) => logs.push('#2 ' + (l ? `[${l}] ` : '') + m));
   return { files: await dump(opfs), logs, sources: analyses.map((a) => a.source), warnings: analyses.map(a => a.warnings), tables2: res2.tables, tables: res.tables, symEntries: res.symEntries, fpEntries: res.fpEntries };
 };
+
+const bytes = (x) => new TextEncoder().encode(x);
+const part = (sym, model, pad) => analyzeArchive([
+  { path: 'a.kicad_sym', data: bytes(`(kicad_symbol_lib (version 20211014) (generator x) (symbol "${sym}" (property "Footprint" "SOT23" (at 0 0 0))))`) },
+  { path: 'SOT23.kicad_mod', data: bytes(`(footprint "SOT23" (layer "F.Cu") (pad "${pad}" smd rect (at 0 0) (size 1 1)) (model "SOT23.step"))`) },
+  { path: 'SOT23.step', data: bytes(model) },
+], sym + '.zip');
+
+window.runSafetyTest = async () => {
+  const opfs = await navigator.storage.getDirectory();
+  const fresh = async () => {
+    for await (const name of opfs.keys()) await opfs.removeEntry(name, { recursive: true });
+    return getDir(opfs, ['lib']);
+  };
+  let lib = await fresh();
+  const imp = (parts, s = {}, h = {}) => runImport(parts, { libMode: 'merged', libName: 'MyParts', policy: 'overwrite', kicadMajor: 10, tableMode: 'none', backup: true, ...s },
+    { dest: { separate: false, sym: { dir: lib, base: 'D:/L' } }, tableDir: opfs, ...h }, () => {});
+  const noBak = (o) => Object.fromEntries(Object.entries(o).filter(([k]) => !k.endsWith('.bak')));
+  const A = part('A', 'AAA', '1'), B = part('B', 'BBB', '9');
+  const out = {};
+  await imp([A]); await imp([B]);
+  out.ab = noBak(await dump(opfs));
+  await imp([B, A]);
+  out.again = noBak(await dump(opfs));
+  await imp([part('A', 'NEW', '2')], { policy: 'skip' });
+  out.skip = noBak(await dump(opfs));
+  await imp([part('A', 'NEW', '2')]);
+  out.updated = await dump(opfs);
+  for (let i = 0; i < 8; i++) await imp([part('A', 'V' + i, '2')]);
+  out.generations = Object.keys(await dump(opfs)).filter((k) => /SOT23\.step\..*\.bak$/.test(k)).length;
+
+  lib = await fresh();
+  await writeFile(opfs, 'sym-lib-table', '(sym_lib_table\n (version 7)\n (lib (name "KiCad") (type "Table") (uri "C:/K/sym-lib-table") (options ""))\n (lib (name "MyParts") (type "KiCad") (uri "D:/old/MyParts.kicad_sym") (options "x=1") (hidden))\n)\n');
+  out.beforeConflict = await dump(opfs);
+  await imp([A], { tableMode: 'write' }).catch((e) => { out.conflictError = e.message; });
+  out.afterConflict = await dump(opfs);
+  await imp([A], { tableMode: 'write' }, { confirmConflicts: async () => true });
+  out.replaced = await dump(opfs);
+
+  out.beforeReadError = out.replaced;
+  const orig = FileSystemFileHandle.prototype.getFile;
+  FileSystemFileHandle.prototype.getFile = function () {
+    if (this.name === 'MyParts.kicad_sym') return Promise.reject(new DOMException('locked', 'NotReadableError'));
+    return orig.call(this);
+  };
+  await imp([B]).catch((e) => { out.readError = e.message; });
+  FileSystemFileHandle.prototype.getFile = orig;
+  out.afterReadError = await dump(opfs);
+  return out;
+};
 window.ready = true;
 </script>

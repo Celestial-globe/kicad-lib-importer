@@ -41,15 +41,22 @@ def load_entries(file_path):
     return name, out
 
 
-def group_inputs(paths):
+def group_inputs(paths, errors=None):
     """ZIP は 1 つずつ、ZIP 以外の単体ファイルはまとめて 1 部品として扱う。
 
     戻り値: [(archive_name, entries)]
+    errors にリストを渡すと、読めないファイルは (path, 例外) を追加して飛ばす。省略時は例外を投げる。
     """
     groups = []
     loose = []
     for p in paths:
-        name, entries = load_entries(p)
+        try:
+            name, entries = load_entries(p)
+        except Exception as e:  # noqa: BLE001  壊れた ZIP・暗号化 ZIP など
+            if errors is None:
+                raise
+            errors.append((p, e))
+            continue
         if len(entries) == 1 and entries[0][0] == name:
             loose.extend(entries)
         else:

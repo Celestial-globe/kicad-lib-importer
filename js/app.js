@@ -1,6 +1,6 @@
 import { readZipRecursive } from './zip.js';
 import { analyzeArchive, sanitizeNickname, normalizeKicadPath } from './kicad.js';
-import { runImport } from './importer.js';
+import { runImport, describeConflicts } from './importer.js';
 
 const $ = (id) => document.getElementById(id);
 const supportsFS = 'showDirectoryPicker' in window;
@@ -352,6 +352,10 @@ function showGlobalSteps(res) {
   };
 }
 
+const confirmConflicts = async (list) => confirm(
+  '同じ名前のライブラリが、別の場所ですでに登録されています。登録先を今回の場所に置き換えますか？\n'
+  + '置き換えると、元のライブラリの部品は KiCad から見えなくなります。\n\n' + describeConflicts(list));
+
 async function run() {
   const chk = canRun();
   if (!chk.ok) return alert(chk.reason);
@@ -397,7 +401,7 @@ async function run() {
       kicadMajor: parseInt(scope === 'global' ? $('kicadMajor').value : '9', 10),
       tableMode,
       backup: $('backup').checked,
-    }, { dest, tableDir, tableTexts: state.tableTexts }, log);
+    }, { dest, tableDir, tableTexts: state.tableTexts, confirmConflicts }, log);
 
     const { symbols, footprints, models } = res.summary;
     log(`✔ 完了: シンボル ${symbols} / フットプリント ${footprints} / 3D モデル ${models}`, 'ok');
