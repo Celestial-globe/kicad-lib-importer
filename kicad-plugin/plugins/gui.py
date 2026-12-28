@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """インポート画面（wxPython）。"""
 import os
+import threading
 import traceback
 
 import wx
@@ -11,6 +12,30 @@ from .kicad_lib import analyze_archive, sanitize_nickname
 from .version import VERSION
 
 ACCEPT_EXT = (".zip", ".kicad_sym", ".lib", ".dcm", ".kicad_mod", ".step", ".stp", ".wrl", ".iges", ".igs", ".stpz", ".wrz")
+
+
+def _expand_dirs(paths):
+    """フォルダを中のファイルに展開し、(パス, フォルダ由来か) を返す。"""
+    for p in paths:
+        if os.path.isdir(p):
+            for root, dirs, names in os.walk(p):
+                dirs.sort()
+                for n in sorted(names):
+                    yield os.path.join(root, n), True
+        else:
+            yield p, False
+
+
+def _load(files):
+    """ファイルを読み込んで解析する。戻り値: ([(名前, 解析結果, 例外)], [(パス, 例外)])"""
+    errors = []
+    loaded = []
+    for name, entries in archive.group_inputs(files, errors):
+        try:
+            loaded.append((name, analyze_archive(entries, name), None))
+        except Exception as e:  # noqa: BLE001
+            loaded.append((name, None, e))
+    return loaded, errors
 
 
 class _DropTarget(wx.FileDropTarget):
@@ -32,6 +57,9 @@ class ImporterDialog(wx.Dialog):
         self.kicad_major = kicad_env.kicad_version()[0]
         self.global_dir = kicad_env.user_config_dir()
         self.files = []
+        self.analyses = []
+        self._busy = False
+        self._queued = []  # 処理中にドロップされたファイル
         self._build(project_dir or kicad_env.board_project_dir() or "")
         self._apply_cfg()
         self._update_ui()
@@ -142,11 +170,15 @@ class ImporterDialog(wx.Dialog):
         self.st_status = wx.StaticText(self, label="")
         b_close = wx.Button(self, wx.ID_CLOSE, label="閉じる")
         b_close.Bind(wx.EVT_BUTTON, lambda e: self._close())
-        self.Bind(wx.EVT_CLOSE, lambda e: self._close())
+        self.Bind(wx.EVT_CLOSE, self._on_close)
         row.Add(self.b_run, 0, wx.RIGHT, 8)
         row.Add(self.st_status, 1, wx.ALIGN_CENTER_VERTICAL)
         row.Add(b_close, 0)
         top.Add(row, 0, wx.EXPAND | wx.ALL, 8)
+        self.gauge = wx.Gauge(self, size=self.FromDIP(wx.Size(-1, 6)))
+        top.Add(self.gauge, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 8)
+        self._timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, lambda e: self.gauge.Pulse(), self._timer)
 
         self.log_ctrl = wx.TextCtrl(self, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_RICH2 | wx.HSCROLL,
                                     size=self.FromDIP(wx.Size(-1, 160)))
@@ -189,12 +221,65 @@ class ImporterDialog(wx.Dialog):
             return "global"
         return "none"
 
+    def _on_close(self, e):
+        if self._busy:  # 書き込みの途中で終了させない
+            if e.CanVeto():
+                e.Veto()
+            self.st_status.SetLabel("処理中です。終わるまでお待ちください")
+            return
+        self._close()
+
     def _close(self):
+        if self._busy:
+            return
         settings.save(self._collect_cfg())
         if self.IsModal():
             self.EndModal(wx.ID_CLOSE)
         else:
             self.Destroy()
+
+    # ------------------------------------------------------------ 別スレッドでの処理
+
+    def _run_task(self, label, work, done):
+        """work() を別スレッドで実行し、画面のスレッドで done(結果, 例外) を呼ぶ。
+
+        work の中では画面の部品に触らないこと（ログは _log_later を使う）。
+        """
+        self._set_busy(True)
+        self.st_status.SetLabel(label)
+
+        def finish(result, error):
+            self._set_busy(False)
+            done(result, error)
+            if self._queued and not self._busy:
+                paths, self._queued = self._queued, []
+                self.add_files(paths)
+
+        def body():
+            result = error = None
+            try:
+                result = work()
+            except Exception as e:  # noqa: BLE001
+                e.trace = traceback.format_exc()
+                error = e
+            wx.CallAfter(finish, result, error)
+
+        threading.Thread(target=body, daemon=True).start()
+
+    def _set_busy(self, busy):
+        self._busy = busy
+        for w in self.GetChildren():
+            if w not in (self.log_ctrl, self.st_status, self.gauge) and not isinstance(w, wx.StaticBox):
+                w.Enable(not busy)
+        if busy:
+            self._timer.Start(60)
+        else:
+            self._timer.Stop()
+            self.gauge.SetValue(0)
+            self._update_ui()
+
+    def _log_later(self, msg, level=None):
+        wx.CallAfter(self.log, msg, level)
 
     # ------------------------------------------------------------ 表示更新
 
@@ -236,30 +321,44 @@ class ImporterDialog(wx.Dialog):
     # ------------------------------------------------------------ 入力ファイル
 
     def add_files(self, paths):
-        for p in paths:
-            if os.path.isdir(p):
-                for root, _, names in os.walk(p):
-                    self.add_files([os.path.join(root, n) for n in sorted(names)])
-                continue
+        if self._busy:
+            self._queued.extend(paths)
+            return
+        ignored = 0
+        added = False
+        for p, from_dir in _expand_dirs(paths):
             if not p.lower().endswith(ACCEPT_EXT):
-                self.log("対象外のファイル: %s" % os.path.basename(p), "warn")
-                continue
-            if p not in self.files:
+                if from_dir:
+                    ignored += 1
+                else:
+                    self.log("対象外のファイル: %s" % os.path.basename(p), "warn")
+            elif p not in self.files:
                 self.files.append(p)
-        self._refresh_files()
+                added = True
+        if ignored:
+            self.log("フォルダ内の対象外のファイル %d 件を除きました" % ignored)
+        if added:
+            self._refresh_files()
 
     def _refresh_files(self):
         self.file_list.DeleteAllItems()
         self.analyses = []
-        errors = []
-        groups = archive.group_inputs(self.files, errors)
+        self.st_status.SetLabel("")
+        if self.files:
+            files = list(self.files)
+            self._run_task("読み込み中…", lambda: _load(files), self._show_files)
+
+    def _show_files(self, result, error):
+        if error:
+            self.log("エラー: %s" % error, "error")
+            self.st_status.SetLabel("読み込みに失敗しました")
+            return
+        loaded, errors = result
         for p, e in errors:  # 読めないファイルだけ外し、ほかは残す
             self.files.remove(p)
             self.log("%s: 読み込めないため一覧から外しました。ZIP が壊れていないか確認してください (%s)" % (os.path.basename(p), e), "error")
-        for name, entries in groups:
-            try:
-                a = analyze_archive(entries, name)
-            except Exception as e:  # noqa: BLE001
+        for name, a, e in loaded:
+            if e:
                 self.log("%s: 解析できませんでした (%s)" % (name, e), "error")
                 continue
             self.analyses.append(a)
@@ -316,12 +415,25 @@ class ImporterDialog(wx.Dialog):
             "libMode": c["libMode"], "libName": c["libName"], "policy": c["policy"], "backup": c["backup"],
             "dest": dest, "scope": scope, "projectDir": project_dir, "globalDir": global_dir,
             "kicadMajor": self.kicad_major, "variables": kicad_env.path_variables(global_dir), "useVars": c["useVars"],
-            "onTableConflict": self._confirm_replace,
+            "onTableConflict": self._ask_replace,
         }
 
+    def _ask_replace(self, conflicts):
+        """処理スレッドから呼ばれる。画面のスレッドで確認し、答えが出るまで待つ。"""
+        answer = [False]
+        answered = threading.Event()
+
+        def ask():
+            try:
+                answer[0] = self._confirm_replace(conflicts)
+            finally:
+                answered.set()
+
+        wx.CallAfter(ask)
+        answered.wait()
+        return answer[0]
+
     def _confirm_replace(self, conflicts):
-        while wx.IsBusy():
-            wx.EndBusyCursor()
         return wx.MessageBox(
             "同じ名前のライブラリが、別の場所ですでに登録されています。登録先を今回の場所に置き換えますか？\n"
             "置き換えると、元のライブラリの部品は KiCad から見えなくなります。\n\n" + describe_conflicts(conflicts),
@@ -339,21 +451,20 @@ class ImporterDialog(wx.Dialog):
             wx.MessageBox(str(e), "KiCad Library Importer", wx.ICON_WARNING, self)
             return
         self.log_ctrl.Clear()
-        try:
-            wx.BeginBusyCursor()
-            r = run_import(self.analyses, s, self.log)
-        except TableConflictError as e:
-            self.log("%s\nファイルは変更していません。" % e, "warn")
+        analyses = list(self.analyses)
+        self._run_task("インポート中…", lambda: run_import(analyses, s, self._log_later),
+                       lambda r, e: self._show_result(s, r, e))
+
+    def _show_result(self, s, r, error):
+        if isinstance(error, TableConflictError):
+            self.log("%s\nファイルは変更していません。" % error, "warn")
             self.st_status.SetLabel("中止しました")
             return
-        except Exception as e:  # noqa: BLE001
-            self.log("エラー: %s" % e, "error")
-            self.log(traceback.format_exc(), "error")
+        if error:
+            self.log("エラー: %s" % error, "error")
+            self.log(error.trace, "error")
             self.st_status.SetLabel("失敗しました")
             return
-        finally:
-            if wx.IsBusy():
-                wx.EndBusyCursor()
         settings.save(self.cfg)
         sm = r["summary"]
         self.st_status.SetLabel("完了: シンボル %d / フットプリント %d / 3D モデル %d" % (sm["symbols"], sm["footprints"], sm["models"]))
@@ -373,8 +484,10 @@ class _Cancelled(Exception):
     pass
 
 
-def show(parent=None, project_dir=None):
+def show(parent=None, project_dir=None, files=()):
     dlg = ImporterDialog(parent, project_dir)
+    if files:
+        wx.CallAfter(dlg.add_files, list(files))
     dlg.ShowModal()
     if dlg:
         dlg.Destroy()

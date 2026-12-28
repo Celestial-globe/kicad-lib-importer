@@ -2,7 +2,8 @@
 # -*- coding: utf-8 -*-
 """KiCad を開かずに使うための起動スクリプト。
 
-GUI:  python standalone.py
+GUI:  python standalone.py [LIB_xxx.zip ...]
+      Windows は「KiCad Library Importer.bat」をダブルクリックするか、ZIP を重ねてドロップしても開けます。
 CLI:  python standalone.py LIB_xxx.zip ... --dest D:/KiCadLib --scope global
 
 KiCad 同梱の Python（Windows は「KiCad コマンドプロンプト」）で実行すると wxPython と pcbnew が使えます。
@@ -10,6 +11,7 @@ KiCad 同梱の Python（Windows は「KiCad コマンドプロンプト」）�
 import argparse
 import os
 import sys
+import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -64,15 +66,41 @@ def cli(argv):
         raise SystemExit(1)
 
 
-def gui():
+def show_error(msg):
+    """pythonw.exe ではコンソールに何も出ないため、画面で知らせる。"""
+    if sys.platform.startswith("win"):
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, msg, "KiCad Library Importer", 0x10)
+    elif sys.stderr:
+        print(msg, file=sys.stderr)
+
+
+def gui(files=()):
+    if sys.platform.startswith("win"):
+        try:  # 高解像度の画面でぼやけないようにする（wx より先に呼ぶ）
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:  # noqa: BLE001
+            pass
     import wx
     from plugins import gui as g
     app = wx.App(False)  # noqa: F841
-    g.show(None)
+    g.show(None, files=[os.path.abspath(f) for f in files])
+
+
+def main(argv):
+    if any(a.startswith("-") for a in argv):
+        cli(argv)
+        return
+    try:
+        gui(argv)
+    except ImportError as e:
+        show_error("wxPython が見つからないため画面を開けません。KiCad 同梱の Python で実行してください。\n\n%s\n%s" % (sys.executable, e))
+        raise SystemExit(1)
+    except Exception:  # noqa: BLE001
+        show_error("起動できませんでした。\n\n%s" % traceback.format_exc())
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1:
-        cli(sys.argv[1:])
-    else:
-        gui()
+    main(sys.argv[1:])
