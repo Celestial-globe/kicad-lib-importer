@@ -119,6 +119,25 @@ def footprint_info(text):
     return name, models
 
 
+_VOLATILE = ("tedit", "tstamp", "uuid")
+
+
+def _canonical(node):
+    if node.type != "list":
+        return node.value
+    return tuple(_canonical(n) for n in node.items if head(n) not in _VOLATILE)
+
+
+def same_footprint(a, b):
+    """空白・引用符・編集日時・UUID の違いを除いて同じ内容か。"""
+    if a == b:
+        return True
+    try:
+        return _canonical(parse(a)) == _canonical(parse(b))
+    except ValueError:
+        return False
+
+
 def analyze_archive(entries_in, archive_name):
     """展開済みエントリ [(path, bytes)] を解析する。"""
     entries = [
@@ -292,6 +311,11 @@ def match_model(ref_path, models, fp_name):
     return None
 
 
+def _saved(m):
+    """保存時のファイル名（衝突を避けて別名にした場合は saveName）。"""
+    return m.get("saveName") or m["fileName"]
+
+
 def rewrite_footprint(fp, models, model_base):
     """フットプリント名と 3D モデルのパスを書き換える。"""
     text = fp["text"]
@@ -309,9 +333,9 @@ def rewrite_footprint(fp, models, model_base):
         atom = mn.items[1]
         m = match_model(atom.value, models, fp["name"])
         if m is not None:
-            p = "%s/%s" % (model_base, m["fileName"])
-            if m["fileName"] not in used:
-                used.append(m["fileName"])
+            p = "%s/%s" % (model_base, _saved(m))
+            if _saved(m) not in used:
+                used.append(_saved(m))
             if atom.value != p:
                 edits.append((atom.start, atom.end, quote(p)))
         elif models:
@@ -319,8 +343,8 @@ def rewrite_footprint(fp, models, model_base):
     if not model_nodes and models:
         m = match_model("", models, fp["name"])
         if m is not None:
-            p = "%s/%s" % (model_base, m["fileName"])
-            used.append(m["fileName"])
+            p = "%s/%s" % (model_base, _saved(m))
+            used.append(_saved(m))
             at = node.end - 1
             edits.append((at, at, "  (model %s\n    (offset (xyz 0 0 0))\n    (scale (xyz 1 1 1))\n    (rotate (xyz 0 0 0))\n  )\n" % quote(p)))
             notes.append("3D モデルの参照が無かったため追加しました（位置・回転は要確認）")
@@ -417,10 +441,12 @@ def merge_dcm(existing, entries, policy="overwrite"):
     return text
 
 
-def update_lib_table(existing, kind, libs, table_version=7):
+def update_lib_table(existing, kind, libs, table_version=7, same_uri=None):
     """sym-lib-table / fp-lib-table にエントリを追加・更新する。
 
     table_version: 新規作成時に書く (version N)。KiCad 8 以降は 7。None なら書かない。
+    same_uri: 2 つの uri が同じ場所を指すか判定する関数（省略時は文字列比較）
+    同じ名前で別の場所を指す行は置き換えたうえで conflicts に入れて返す。適用するかは呼び出し側で決める。
     """
     top = "sym_lib_table" if kind == "sym" else "fp_lib_table"
 
@@ -428,7 +454,8 @@ def update_lib_table(existing, kind, libs, table_version=7):
         return '(lib (name %s)(type %s)(uri %s)(options "")(descr %s))' % (
             quote(l["name"]), quote(l["type"]), quote(l["uri"]), quote(l.get("descr") or ""))
 
-    added, updated, unchanged = [], [], []
+    same_uri = same_uri or (lambda a, b: a == b)
+    added, updated, unchanged, conflicts = [], [], [], []
     if existing and existing.strip():
         text = existing
     else:
@@ -445,10 +472,17 @@ def update_lib_table(existing, kind, libs, table_version=7):
     for l in libs:
         ex = by_name.get(l["name"])
         if ex is not None:
-            if child_value(ex, "uri") == l["uri"] and child_value(ex, "type") == l["type"]:
+            old_uri, old_type = child_value(ex, "uri") or "", child_value(ex, "type") or ""
+            if old_type == l["type"] and same_uri(old_uri, l["uri"]):
                 unchanged.append(l["name"])
                 continue
-            edits.append((ex.start, ex.end, entry_text(l)))
+            conflicts.append({"name": l["name"], "old": old_uri, "new": l["uri"]})
+            # options や hidden など、ほかの設定は残す
+            cells = [(child(ex, k), l[k]) for k in ("type", "uri")]
+            if all(c is not None and len(c.items) > 1 for c, _ in cells):
+                edits.extend((c.items[1].start, c.items[1].end, quote(v)) for c, v in cells)
+            else:
+                edits.append((ex.start, ex.end, entry_text(l)))
             updated.append(l["name"])
         else:
             appended.append("  " + entry_text(l))
@@ -459,7 +493,7 @@ def update_lib_table(existing, kind, libs, table_version=7):
         edits.append((at, at, sep + "\n".join(appended) + "\n"))
     return {
         "text": apply_edits(text, edits), "added": added, "updated": updated, "unchanged": unchanged,
-        "changed": bool(added or updated),
+        "conflicts": conflicts, "changed": bool(added or updated),
     }
 
 

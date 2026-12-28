@@ -64,7 +64,7 @@ try {
   assert.match(st, /\(lib \(name "MyParts"\)\(type "KiCad"\)\(uri "\$\{KIPRJMOD\}\/lib\/MyParts\.kicad_sym"\)/);
   assert.match(st, /\(name "MyParts_legacy"\)\(type "Legacy"\)/);
   assert.match(f['proj/fp-lib-table'], /\(uri "\$\{KIPRJMOD\}\/lib\/MyParts\.pretty"\)/);
-  assert.ok(f['proj/sym-lib-table.bak']);
+  assert.ok(Object.keys(f).some((k) => /^proj\/sym-lib-table\.\d{8}-\d{6}-\d{3}\.bak$/.test(k)));
   assert.equal(r.tables2.sym.changed, false);
   console.log('\n--- sym-lib-table ---\n' + st);
   console.log('--- fp-lib-table ---\n' + f['proj/fp-lib-table']);
@@ -104,6 +104,25 @@ try {
   assert.match(r6.tables.sym.text, /name "Device"/);
   assert.match(r6.tables.sym.text, /name "MyParts"/);
   assert.equal(r6.tables.fp, undefined);
+
+  // 既存のライブラリを壊さないこと
+  const S = await page.evaluate(() => window.runSafetyTest());
+  assert.equal(S.ab['lib/MyParts.3dshapes/SOT23.step'], 'AAA');
+  assert.equal(S.ab['lib/MyParts.3dshapes/SOT23_B.step'], 'BBB');
+  assert.match(S.ab['lib/MyParts.pretty/SOT23.kicad_mod'], /pad "1"/);
+  assert.match(S.ab['lib/MyParts.pretty/SOT23_B.kicad_mod'], /pad "9"[\s\S]*SOT23_B\.step/);
+  assert.match(S.ab['lib/MyParts.kicad_sym'], /"MyParts:SOT23"[\s\S]*"MyParts:SOT23_B"/);
+  assert.deepEqual(S.again, S.ab, '入れ直しで変化している');
+  assert.deepEqual(S.skip, S.ab, 'スキップなのに変化している');
+  assert.equal(S.updated['lib/MyParts.3dshapes/SOT23.step'], 'NEW');
+  assert.equal(Object.entries(S.updated).filter(([k, v]) => /SOT23\.step\..*\.bak$/.test(k) && v === 'AAA').length, 1);
+  assert.equal(S.generations, 5);
+  assert.match(S.conflictError, /別の場所で登録済み/);
+  assert.deepEqual(S.afterConflict, S.beforeConflict, '中止したのに変化している');
+  assert.match(S.replaced['sym-lib-table'], /\(uri "D:\/L\/MyParts\.kicad_sym"\) \(options "x=1"\) \(hidden\)/);
+  assert.match(S.replaced['sym-lib-table'], /\(type "Table"\)/);
+  assert.match(S.readError, /読み込めないため中止/);
+  assert.deepEqual(S.afterReadError, S.beforeReadError, '読み込みエラーで変化している');
 
   assert.deepEqual(errors, []);
   console.log('\nALL TESTS PASSED');

@@ -32,12 +32,16 @@ def cli(argv):
     p.add_argument("--kicad-version", type=int, help="KiCad のメジャーバージョン（省略時は自動検出）")
     p.add_argument("--skip-existing", action="store_true", help="同名の部品があるときはスキップ（既定は上書き）")
     p.add_argument("--no-backup", action="store_true", help=".bak を作らない")
+    p.add_argument("--replace-entry", action="store_true", help="同じ名前のライブラリが別の場所で登録済みでも置き換える（既定は中止）")
     p.add_argument("--no-vars", action="store_true", help="パスを ${VAR} で書き換えない")
     a = p.parse_args(argv)
 
     separate = bool(a.fp_dest or a.model_dest)
     config_dir = a.config_dir or kicad_env.user_config_dir()
-    analyses = [analyze_archive(e, n) for n, e in archive.group_inputs(a.files)]
+    errors = []
+    analyses = [analyze_archive(e, n) for n, e in archive.group_inputs(a.files, errors)]
+    for path, e in errors:
+        print("! %s: 読み込めないため飛ばします (%s)" % (path, e))
     for x in analyses:
         for w in x["warnings"]:
             print("! %s: %s" % (x["archiveName"], w))
@@ -48,10 +52,16 @@ def cli(argv):
         "scope": a.scope, "projectDir": a.project, "globalDir": config_dir,
         "kicadMajor": a.kicad_version or kicad_env.kicad_version()[0],
         "variables": kicad_env.path_variables(config_dir), "useVars": not a.no_vars,
+        "onTableConflict": lambda conflicts: a.replace_entry,
     }
-    r = run_import(analyses, s, lambda m, level=None: print(m))
+    try:
+        r = run_import(analyses, s, lambda m, level=None: print(m))
+    except (ValueError, OSError) as e:
+        raise SystemExit("エラー: %s" % e)
     sm = r["summary"]
     print("完了: シンボル %d / フットプリント %d / 3D モデル %d" % (sm["symbols"], sm["footprints"], sm["models"]))
+    if errors:
+        raise SystemExit(1)
 
 
 def gui():

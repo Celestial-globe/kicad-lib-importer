@@ -6,7 +6,7 @@ import traceback
 import wx
 
 from . import archive, kicad_env, settings
-from .importer import run_import
+from .importer import run_import, describe_conflicts, TableConflictError
 from .kicad_lib import analyze_archive, sanitize_nickname
 from .version import VERSION
 
@@ -127,7 +127,7 @@ class ImporterDialog(wx.Dialog):
         row.Add(wx.StaticText(self, label="同名の部品があるとき:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
         self.ch_policy = wx.Choice(self, choices=["上書きする", "スキップする"])
         row.Add(self.ch_policy, 0, wx.RIGHT, 16)
-        self.cb_backup = wx.CheckBox(self, label="上書き前のファイルを .bak として残す")
+        self.cb_backup = wx.CheckBox(self, label="上書き前のファイルを日時付きの .bak として残す（5 世代）")
         row.Add(self.cb_backup, 0, wx.ALIGN_CENTER_VERTICAL)
         box.Add(row, 0, wx.ALL, 3)
         self.cb_vars = wx.CheckBox(self, label="KiCad のパス変数（例: ${MY_KICAD_LIB}）の下にあるときは変数でパスを書く")
@@ -251,11 +251,11 @@ class ImporterDialog(wx.Dialog):
     def _refresh_files(self):
         self.file_list.DeleteAllItems()
         self.analyses = []
-        try:
-            groups = archive.group_inputs(self.files)
-        except Exception as e:  # noqa: BLE001
-            self.log("読み込みエラー: %s" % e, "error")
-            groups = []
+        errors = []
+        groups = archive.group_inputs(self.files, errors)
+        for p, e in errors:  # 読めないファイルだけ外し、ほかは残す
+            self.files.remove(p)
+            self.log("%s: 読み込めないため一覧から外しました。ZIP が壊れていないか確認してください (%s)" % (os.path.basename(p), e), "error")
         for name, entries in groups:
             try:
                 a = analyze_archive(entries, name)
@@ -315,8 +315,17 @@ class ImporterDialog(wx.Dialog):
         return {
             "libMode": c["libMode"], "libName": c["libName"], "policy": c["policy"], "backup": c["backup"],
             "dest": dest, "scope": scope, "projectDir": project_dir, "globalDir": global_dir,
-            "kicadMajor": self.kicad_major, "variables": kicad_env.path_variables(), "useVars": c["useVars"],
+            "kicadMajor": self.kicad_major, "variables": kicad_env.path_variables(global_dir), "useVars": c["useVars"],
+            "onTableConflict": self._confirm_replace,
         }
+
+    def _confirm_replace(self, conflicts):
+        while wx.IsBusy():
+            wx.EndBusyCursor()
+        return wx.MessageBox(
+            "同じ名前のライブラリが、別の場所ですでに登録されています。登録先を今回の場所に置き換えますか？\n"
+            "置き換えると、元のライブラリの部品は KiCad から見えなくなります。\n\n" + describe_conflicts(conflicts),
+            "登録先の置き換え", wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING, self) == wx.YES
 
     def _on_run(self, _):
         if not self.analyses:
@@ -333,6 +342,10 @@ class ImporterDialog(wx.Dialog):
         try:
             wx.BeginBusyCursor()
             r = run_import(self.analyses, s, self.log)
+        except TableConflictError as e:
+            self.log("%s\nファイルは変更していません。" % e, "warn")
+            self.st_status.SetLabel("中止しました")
+            return
         except Exception as e:  # noqa: BLE001
             self.log("エラー: %s" % e, "error")
             self.log(traceback.format_exc(), "error")

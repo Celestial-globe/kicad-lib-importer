@@ -6,6 +6,7 @@
 import glob
 import json
 import os
+import pathlib
 import shutil
 import subprocess
 import sys
@@ -19,6 +20,7 @@ FIXTURES = os.path.join(REPO, "tests", "fixtures")
 sys.path.insert(0, PLUGIN)
 
 from plugins import archive, kicad_env, kicad_lib  # noqa: E402
+from plugins import importer  # noqa: E402
 from plugins.importer import run_import  # noqa: E402
 from plugins.sexpr import parse  # noqa: E402
 
@@ -34,6 +36,19 @@ def analyses(*names):
 def read(p):
     with open(p, encoding="utf-8") as f:
         return f.read()
+
+
+def baks(folder, name):
+    return sorted(glob.glob(os.path.join(glob.escape(folder), name + ".*.bak")))
+
+
+def part(sym, model=b"M", pad="1", model_name="SOT23.step"):
+    """フットプリント名と 3D モデル名が SOT23 で共通の部品。"""
+    return kicad_lib.analyze_archive([
+        ("a.kicad_sym", ('(kicad_symbol_lib (version 20211014) (generator x) (symbol "%s" (property "Footprint" "SOT23" (at 0 0 0))))' % sym).encode()),
+        ("SOT23.kicad_mod", ('(footprint "SOT23" (layer "F.Cu") (pad "%s" smd rect (at 0 0) (size 1 1)) (model "%s"))' % (pad, model_name)).encode()),
+        (model_name, model),
+    ], sym + ".zip")
 
 
 def table_libs(text, top):
@@ -134,7 +149,7 @@ class TestImport(Base):
         sym = table_libs(read(os.path.join(cfg, "sym-lib-table")), "sym_lib_table")
         self.assertIn("Device", sym)  # 既存の標準ライブラリは残る
         self.assertEqual(sym["MyParts"]["uri"], lib.replace("\\", "/") + "/MyParts.kicad_sym")
-        self.assertEqual(read(os.path.join(cfg, "sym-lib-table.bak")), GLOBAL_SYM)
+        self.assertEqual(read(baks(cfg, "sym-lib-table")[0]), GLOBAL_SYM)
         # 2 回目: 同じライブラリへの追記ではテーブルは変わらない
         before = read(os.path.join(cfg, "fp-lib-table"))
         r = self.run_imp(analyses("STM32F103C8T6.zip"), dest={"separate": False, "sym": lib}, scope="global", globalDir=cfg)
@@ -212,6 +227,192 @@ class TestImport(Base):
         self.assertEqual(read(p).count('(symbol "LM358DR"'), 1)
 
 
+class TestDataSafety(Base):
+    """既存のライブラリを壊さないこと。"""
+
+    def files(self):
+        lib = self.path("lib")
+        out = {}
+        for root, _, names in os.walk(lib):
+            for n in names:
+                with open(os.path.join(root, n), "rb") as f:
+                    out[os.path.relpath(os.path.join(root, n), lib).replace(os.sep, "/")] = f.read()
+        return out
+
+    def sym_fp(self):
+        _, syms = kicad_lib.extract_kicad_symbols(self.files()["MyParts.kicad_sym"].decode())
+        return {s["name"]: s["footprint"] for s in syms}
+
+    def check_a_and_b_separate(self):
+        f = self.files()
+        self.assertEqual(f["MyParts.3dshapes/SOT23.step"], b"AAA")
+        self.assertEqual(f["MyParts.3dshapes/SOT23_B.step"], b"BBB")
+        self.assertIn(b'(pad "1"', f["MyParts.pretty/SOT23.kicad_mod"])
+        self.assertIn(b'(pad "9"', f["MyParts.pretty/SOT23_B.kicad_mod"])
+        self.assertIn(b"/SOT23_B.step", f["MyParts.pretty/SOT23_B.kicad_mod"])
+        self.assertEqual(self.sym_fp(), {"A": "MyParts:SOT23", "B": "MyParts:SOT23_B"})
+
+    def test_same_names_in_different_parts(self):
+        self.run_imp([part("A", b"AAA")])
+        self.run_imp([part("B", b"BBB", "9")])
+        self.check_a_and_b_separate()
+        # 入れ直しても別名が増えない
+        self.run_imp([part("B", b"BBB", "9"), part("A", b"AAA")])
+        self.check_a_and_b_separate()
+        self.assertEqual(len([n for n in self.files() if not n.endswith(".bak")]), 5)
+
+    def test_same_names_in_one_run(self):
+        self.run_imp([part("A", b"AAA"), part("B", b"BBB", "9")])
+        self.check_a_and_b_separate()
+
+    def test_same_model_but_different_pads(self):
+        self.run_imp([part("A"), part("B", pad="9")])
+        f = self.files()
+        self.assertIn(b'(pad "1"', f["MyParts.pretty/SOT23.kicad_mod"])
+        self.assertIn(b'(pad "9"', f["MyParts.pretty/SOT23_B.kicad_mod"])
+        self.assertNotIn("MyParts.3dshapes/SOT23_B.step", f)
+
+    def test_identical_footprint_is_shared(self):
+        self.run_imp([part("A"), part("B")])
+        self.assertEqual(self.sym_fp(), {"A": "MyParts:SOT23", "B": "MyParts:SOT23"})
+        # 共有中のフットプリントは、片方の部品を更新しても、もう片方には影響しない
+        self.run_imp([part("A", b"NEW", "7")])
+        f = self.files()
+        self.assertIn(b'(pad "1"', f["MyParts.pretty/SOT23.kicad_mod"])
+        self.assertEqual(f["MyParts.3dshapes/SOT23.step"], b"M")
+        self.assertEqual(self.sym_fp(), {"A": "MyParts:SOT23_A", "B": "MyParts:SOT23"})
+
+    def test_updated_part_overwrites_with_backup(self):
+        self.run_imp([part("A", b"AAA")])
+        self.run_imp([part("A", b"NEW", "2")])
+        lib = self.path("lib")
+        f = self.files()
+        self.assertEqual(f["MyParts.3dshapes/SOT23.step"], b"NEW")
+        self.assertIn(b'(pad "2"', f["MyParts.pretty/SOT23.kicad_mod"])
+        self.assertEqual(len(baks(os.path.join(lib, "MyParts.3dshapes"), "SOT23.step")), 1)
+        self.assertIn('(pad "1"', read(baks(os.path.join(lib, "MyParts.pretty"), "SOT23.kicad_mod")[0]))
+
+    def test_skip_keeps_everything(self):
+        self.run_imp([part("A", b"AAA")])
+        before = self.files()
+        self.run_imp([part("A", b"NEW", "2")], policy="skip")
+        self.assertEqual(self.files(), before)
+
+    def test_skip_does_not_add_unused_copy_of_shared_footprint(self):
+        self.run_imp([part("A"), part("B")])
+        before = self.files()
+        self.run_imp([part("A", b"NEW", "2")], policy="skip")
+        self.assertEqual(self.files(), before)
+
+    def test_shared_separate_folders(self):
+        dest = {"separate": True, "sym": self.path("s"), "fp": self.path("lib", "Co.pretty"), "model": self.path("lib")}
+        self.run_imp([part("A", b"AAA")], dest=dest, libName="L1")
+        self.run_imp([part("B", b"BBB", "9")], dest=dest, libName="L2")
+        f = self.files()
+        self.assertEqual((f["SOT23.step"], f["SOT23_B.step"]), (b"AAA", b"BBB"))
+        self.assertIn(b'(pad "1"', f["Co.pretty/SOT23.kicad_mod"])
+
+    def test_read_error_aborts_without_changes(self):
+        self.run_imp([part("A")])
+        before = self.files()
+        orig = importer.read_bytes
+
+        def locked(path):
+            if path.endswith("MyParts.kicad_sym"):
+                raise OSError("locked")
+            return orig(path)
+        importer.read_bytes = locked
+        try:
+            with self.assertRaises(OSError):
+                self.run_imp([part("B", b"BBB", "9")])
+        finally:
+            importer.read_bytes = orig
+        self.assertEqual(self.files(), before)
+
+    def test_read_bytes_none_only_when_missing(self):
+        self.assertIsNone(importer.read_bytes(os.path.join(self.tmp, "none")))
+        with self.assertRaises(OSError):  # フォルダは「存在しない」ではない
+            importer.read_bytes(self.tmp)
+
+    def test_write_error_rolls_back(self):
+        self.run_imp([part("A")])
+        before = self.files()
+        orig, calls = os.replace, []
+
+        def fail_third(a, b):
+            calls.append(b)
+            if len(calls) == 3:
+                raise PermissionError("locked")
+            return orig(a, b)
+        os.replace = fail_third
+        try:
+            with self.assertRaises(OSError):
+                self.run_imp([part("B", b"BBB", "9")], backup=False)
+        finally:
+            os.replace = orig
+        self.assertEqual(self.files(), before)
+
+    def test_backup_generations(self):
+        lib = self.path("lib")
+        for i in range(8):
+            self.run_imp([part("A", pad=str(i))])
+        got = baks(os.path.join(lib, "MyParts.pretty"), "SOT23.kicad_mod")
+        self.assertEqual(len(got), importer.BACKUP_KEEP)
+        self.assertIn('(pad "6"', read(got[-1]))
+        self.run_imp([part("A", pad="7")])  # 変更が無ければ増えない
+        self.assertEqual(baks(os.path.join(lib, "MyParts.pretty"), "SOT23.kicad_mod"), got)
+
+    def test_missing_global_table_leaves_nothing(self):
+        with self.assertRaises(ValueError):
+            self.run_imp([part("A")], scope="global", globalDir=self.path("cfg"))
+        self.assertEqual(self.files(), {})
+
+    def kicad10_tables(self):
+        cfg = self.path("cfg")
+        for k in ("sym", "fp"):
+            with open(os.path.join(cfg, k + "-lib-table"), "w", encoding="utf-8") as f:
+                f.write('(%s_lib_table\n\t(version 7)\n\t(lib (name "KiCad") (type "Table") (uri "C:/KiCad/10.0/%s-lib-table") (options "") (descr "KiCad Default Libraries"))\n'
+                        '\t(lib (name "MyParts") (type "KiCad") (uri "D:/old/MyParts") (options "x=1") (descr "mine") (hidden))\n)\n' % (k, k))
+        return cfg
+
+    def test_table_conflict(self):
+        cfg = self.kicad10_tables()
+        before = read(os.path.join(cfg, "sym-lib-table"))
+        kw = {"scope": "global", "globalDir": cfg, "kicadMajor": 10}
+        with self.assertRaises(importer.TableConflictError):
+            self.run_imp([part("A")], **kw)
+        self.assertEqual((self.files(), read(os.path.join(cfg, "sym-lib-table"))), ({}, before))
+        asked = []
+        self.run_imp([part("A")], onTableConflict=lambda c: asked.extend(c) or True, **kw)
+        self.assertEqual([(c["file"], c["name"], c["old"]) for c in asked],
+                         [("sym-lib-table", "MyParts", "D:/old/MyParts"), ("fp-lib-table", "MyParts", "D:/old/MyParts")])
+        text = read(os.path.join(cfg, "sym-lib-table"))
+        self.assertTrue(table_libs(text, "sym_lib_table")["MyParts"]["uri"].endswith("/lib/MyParts.kicad_sym"))
+        self.assertIn('(options "x=1") (descr "mine") (hidden)', text)
+        self.assertIn('(name "KiCad") (type "Table") (uri "C:/KiCad/10.0/sym-lib-table")', text)
+
+    def test_same_place_written_differently_is_not_conflict(self):
+        proj = self.path("proj")
+        lib = self.path("proj", "lib")
+        dest = {"separate": False, "sym": lib}
+        self.run_imp([part("A")], dest=dest, scope="project", projectDir=proj)
+        p = os.path.join(proj, "sym-lib-table")
+        text = read(p).replace("${KIPRJMOD}", "${MYPROJ}")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+        self.run_imp([part("B")], dest=dest, scope="project", projectDir=proj, variables={"MYPROJ": proj})
+        self.assertEqual(read(p), text)
+
+    def test_broken_zip_does_not_hide_others(self):
+        bad = os.path.join(self.tmp, "bad.zip")
+        with open(bad, "w") as f:
+            f.write("<html>login</html>")
+        errors = []
+        groups = archive.group_inputs([bad, os.path.join(FIXTURES, "LIB_NE555.zip")], errors)
+        self.assertEqual([g[0] for g in groups], ["LIB_NE555.zip"])
+        self.assertEqual([e[0] for e in errors], [bad])
+
+
 class TestPaths(unittest.TestCase):
     def test_to_kicad_path(self):
         base = tempfile.gettempdir()
@@ -263,7 +464,7 @@ for (const [name, entries] of inputs) {
   out[name] = { source: a.source, partName: a.partName, fps, syms, merged, table, warnings: a.warnings };
 }
 console.log(JSON.stringify(out));
-""" % ("file://" + os.path.join(REPO, "js", "kicad.js").replace("\\", "/"))
+""" % pathlib.Path(REPO, "js", "kicad.js").as_uri()
         import base64
         paths = sorted(glob.glob(os.path.join(FIXTURES, "*.zip")))
         groups = archive.group_inputs(paths)
@@ -271,9 +472,9 @@ console.log(JSON.stringify(out));
         tmp = tempfile.mkdtemp()
         try:
             js = os.path.join(tmp, "parity.mjs")
-            with open(js, "w") as f:
+            with open(js, "w", encoding="utf-8") as f:
                 f.write(script)
-            res = subprocess.run(["node", js], input=payload, capture_output=True, text=True, check=True)
+            res = subprocess.run(["node", js], input=payload, capture_output=True, encoding="utf-8", check=True)
         finally:
             shutil.rmtree(tmp)
         web = json.loads(res.stdout)

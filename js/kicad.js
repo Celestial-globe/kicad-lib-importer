@@ -93,6 +93,18 @@ export function footprintInfo(text) {
   return { name: nameAtom ? nameAtom.value : 'unnamed', models };
 }
 
+const VOLATILE = new Set(['tedit', 'tstamp', 'uuid']);
+const canonical = (n) => (n.type !== 'list' ? n.value
+  : n.items.filter((c) => !VOLATILE.has(head(c))).map(canonical));
+
+/** 空白・引用符・編集日時・UUID の違いを除いて同じ内容か */
+export function sameFootprint(a, b) {
+  if (a === b) return true;
+  try {
+    return JSON.stringify(canonical(parse(a))) === JSON.stringify(canonical(parse(b)));
+  } catch { return false; }
+}
+
 /**
  * アーカイブ（展開済みエントリ）を解析
  * @param {Array<{path:string,data:Uint8Array}>} entriesIn
@@ -265,6 +277,9 @@ function matchModel(refPath, models, fpName) {
   return null;
 }
 
+/** 保存時のファイル名（衝突を避けて別名にした場合は saveName） */
+const savedName = (m) => m.saveName || m.fileName;
+
 /**
  * フットプリントの名前と 3D モデルパスを書き換え
  * @param {object} fp analyzeArchive の footprints 要素
@@ -287,8 +302,8 @@ export function rewriteFootprint(fp, models, modelBase) {
     if (!atom) continue;
     const m = matchModel(atom.value, models, fp.name);
     if (m) {
-      const p = `${modelBase}/${m.fileName}`;
-      used.add(m.fileName);
+      const p = `${modelBase}/${savedName(m)}`;
+      used.add(savedName(m));
       if (atom.value !== p) edits.push({ start: atom.start, end: atom.end, text: quote(p) });
     } else if (models.length) {
       notes.push(`3D モデル "${atom.value}" に対応するファイルが見つかりません`);
@@ -297,8 +312,8 @@ export function rewriteFootprint(fp, models, modelBase) {
   if (!modelNodes.length && models.length) {
     const m = matchModel('', models, fp.name);
     if (m) {
-      const p = `${modelBase}/${m.fileName}`;
-      used.add(m.fileName);
+      const p = `${modelBase}/${savedName(m)}`;
+      used.add(savedName(m));
       const at = node.end - 1;
       edits.push({
         start: at, end: at,
@@ -406,6 +421,7 @@ export function mergeDcm(existing, entries, policy = 'overwrite') {
  * @param {string|null} existing
  * @param {'sym'|'fp'} kind
  * @param {Array<{name:string,type:string,uri:string,descr?:string}>} libs
+ * 同じ名前で別の場所を指す行は置き換えたうえで conflicts に入れて返す。適用するかは呼び出し側で決める。
  * @param {{tableVersion?:number|null}} opts tableVersion: 新規作成時に書く (version N)。KiCad 8 以降は 7。null なら書かない
  */
 export function updateLibTable(existing, kind, libs, opts = {}) {
@@ -413,7 +429,7 @@ export function updateLibTable(existing, kind, libs, opts = {}) {
   const tableVersion = opts.tableVersion === undefined ? 7 : opts.tableVersion;
   const entryText = (l) =>
     `(lib (name ${quote(l.name)})(type ${quote(l.type)})(uri ${quote(l.uri)})(options "")(descr ${quote(l.descr || '')}))`;
-  const added = [], updated = [], unchanged = [];
+  const added = [], updated = [], unchanged = [], conflicts = [];
   let text = existing && existing.trim() ? existing : `(${top}\n${tableVersion ? `  (version ${tableVersion})\n` : ''})\n`;
   const root = parse(text);
   const table = root.items.find((n) => head(n) === top);
@@ -425,7 +441,11 @@ export function updateLibTable(existing, kind, libs, opts = {}) {
     const ex = byName.get(l.name);
     if (ex) {
       if (childValue(ex, 'uri') === l.uri && childValue(ex, 'type') === l.type) { unchanged.push(l.name); continue; }
-      edits.push({ start: ex.start, end: ex.end, text: entryText(l) });
+      conflicts.push({ name: l.name, old: childValue(ex, 'uri') || '', new: l.uri });
+      // options や hidden など、ほかの設定は残す
+      const cells = ['type', 'uri'].map((k) => [child(ex, k)?.items[1], l[k]]);
+      if (cells.every(([c]) => c)) for (const [c, v] of cells) edits.push({ start: c.start, end: c.end, text: quote(v) });
+      else edits.push({ start: ex.start, end: ex.end, text: entryText(l) });
       updated.push(l.name);
     } else {
       appended.push('  ' + entryText(l));
@@ -437,7 +457,7 @@ export function updateLibTable(existing, kind, libs, opts = {}) {
     const sep = /\n\s*$/.test(text.slice(0, at)) ? '' : '\n';
     edits.push({ start: at, end: at, text: sep + appended.join('\n') + '\n' });
   }
-  return { text: applyEdits(text, edits), added, updated, unchanged, changed: added.length + updated.length > 0 };
+  return { text: applyEdits(text, edits), added, updated, unchanged, conflicts, changed: added.length + updated.length > 0 };
 }
 
 /** KiCad メジャーバージョンから lib-table の version を決める */
