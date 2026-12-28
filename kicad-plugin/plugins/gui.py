@@ -268,6 +268,10 @@ class ImporterDialog(wx.Dialog):
 
     def _set_busy(self, busy):
         self._busy = busy
+        if busy:
+            # フォーカスのある部品を無効化すると、Windows は次の部品へフォーカスを移し、それがラジオボタンだと
+            # 選択まで変わってしまう。先にログ欄へ移しておく
+            self.log_ctrl.SetFocus()
         for w in self.GetChildren():
             if w not in (self.log_ctrl, self.st_status, self.gauge) and not isinstance(w, wx.StaticBox):
                 w.Enable(not busy)
