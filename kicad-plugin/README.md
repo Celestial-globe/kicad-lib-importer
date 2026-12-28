@@ -62,7 +62,20 @@ Web 版で「KiCad から見たパス」を入力していた欄は不要にな�
 
 ## KiCad を開かずに使う
 
-同梱の `standalone.py` で、画面だけ、またはコマンドラインで実行できます。KiCad 同梱の Python（Windows は「KiCad コマンドプロンプト」）で動かすと wxPython がそのまま使えます。
+### Windows（ダブルクリック）
+
+1. `kicad-lib-importer-standalone-<バージョン>.zip` を入手して展開（GitHub からリポジトリの ZIP をダウンロードして `kicad-plugin` フォルダを使っても同じです）
+2. **`KiCad Library Importer.bat`** をダブルクリック
+
+- ZIP を `.bat` に重ねてドロップすると、読み込んだ状態で開きます
+- `KiCad Library Importer.bat` を右クリック →「ショートカットの作成」で、デスクトップなどに置けます（`.bat` だけを別の場所へ移動すると動きません）
+- KiCad 7〜10 のうち、インストール済みで一番新しい版に同梱の Python を使います。KiCad 11 だけの環境では開けません
+- KiCad を既定以外の場所に入れている場合は、環境変数 `KICAD_PYTHON` に `<KiCad のフォルダ>\bin\pythonw.exe` を指定してください
+- グローバル登録の対象は、画面の「KiCad 設定フォルダ」に表示されたバージョンです
+
+### コマンドライン・macOS・Linux
+
+`standalone.py` で、画面だけ、またはコマンドラインで実行できます。KiCad 同梱の Python（Windows は「KiCad コマンドプロンプト」）で動かすと wxPython がそのまま使えます。
 
 ```
 python standalone.py                                   # 画面を開く
@@ -76,8 +89,9 @@ python standalone.py --help
 ```
 kicad-plugin/
   metadata.json        PCM 用のパッケージ情報
-  build.py             PCM 用 ZIP の作成
+  build.py             PCM 用・単体起動用 ZIP の作成
   standalone.py        単体起動（GUI / CLI）
+  KiCad Library Importer.bat  単体起動（Windows でダブルクリック）
   plugins/
     __init__.py        プラグイン登録
     action.py          pcbnew.ActionPlugin
@@ -88,7 +102,8 @@ kicad-plugin/
     archive.py         ZIP 展開（入れ子の ZIP 対応）
     kicad_env.py       KiCad のバージョン・設定フォルダ・パス変数の検出
     settings.py        設定の保存
-  tests/test_plugin.py
+  tests/test_plugin.py       取り込み処理
+  tests/test_standalone.py   単体起動と画面（画面は wxPython があるときだけ）
 ```
 
 テスト（KiCad は不要。Node.js があれば Web 版と同じ入力で同じ出力になることも確認します）:

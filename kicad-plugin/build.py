@@ -2,6 +2,7 @@
 """KiCad のプラグイン & コンテンツマネージャー (PCM) で「ファイルからインストール」できる ZIP を作る。
 
     python3 kicad-plugin/build.py          → kicad-plugin/dist/kicad-lib-importer-pcm-<version>.zip
+                                             kicad-plugin/dist/kicad-lib-importer-standalone-<version>.zip（単体起動用）
 """
 import json
 import os
@@ -27,6 +28,16 @@ def main():
         for name in sorted(os.listdir(os.path.join(HERE, "plugins"))):
             if name.endswith((".py", ".png")):
                 z.write(os.path.join(HERE, "plugins", name), "plugins/" + name)
+    print(out)
+
+    top = "kicad-lib-importer-%s/" % version
+    out = os.path.join(dist, "kicad-lib-importer-standalone-%s.zip" % version)
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for name in ("KiCad Library Importer.bat", "standalone.py", "README.md"):
+            z.write(os.path.join(HERE, name), top + name)
+        for name in sorted(os.listdir(os.path.join(HERE, "plugins"))):
+            if name.endswith((".py", ".png")):
+                z.write(os.path.join(HERE, "plugins", name), top + "plugins/" + name)
     print(out)
 
 

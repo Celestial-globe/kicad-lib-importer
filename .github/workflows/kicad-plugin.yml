@@ -21,6 +21,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
+      - name: Install wxPython (画面のテスト用)
+        if: matrix.os == 'windows-latest'
+        run: pip install --only-binary=wxPython wxPython
       - name: Test
         run: python -m unittest discover -s kicad-plugin/tests -v
       - name: Build PCM package
@@ -29,4 +32,9 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         with:
           name: kicad-lib-importer-pcm
-          path: kicad-plugin/dist/*.zip
+          path: kicad-plugin/dist/kicad-lib-importer-pcm-*.zip
+      - uses: actions/upload-artifact@v4
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          name: kicad-lib-importer-standalone
+          path: kicad-plugin/dist/kicad-lib-importer-standalone-*.zip
