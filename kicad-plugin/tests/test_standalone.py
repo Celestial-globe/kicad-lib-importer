@@ -70,8 +70,7 @@ class TestBatFile(unittest.TestCase):
             return os.path.join(d, "pythonw.exe")
 
         def run(**env):
-            e = dict(os.environ, ProgramFiles=pf, LOCALAPPDATA=local, KLI_PRINT="1", **env)
-            e.pop("ProgramW6432", None)
+            e = dict(os.environ, PROGRAMFILES=pf, PROGRAMW6432=pf, LOCALAPPDATA=local, KLI_PRINT="1", **env)
             r = subprocess.run(["cmd", "/c", BAT], env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             return r.returncode, r.stdout.decode("mbcs").strip().strip('"')
 
@@ -109,11 +108,25 @@ class TestGui(unittest.TestCase):
         self.d.rb_none.SetValue(True)
 
     def pump(self, until, timeout=20):
+        """until() が真になるまで、実際のイベントループを回す。"""
         end = time.time() + timeout
-        while not until():
-            self.assertLess(time.time(), end, "時間切れ: " + self.d.log_ctrl.GetValue())
-            wx.Yield()
-            time.sleep(0.005)
+        loop = wx.GUIEventLoop()
+        stop = threading.Event()
+
+        def check():
+            if loop.IsRunning() and (until() or time.time() > end):
+                loop.Exit()
+
+        def poll():
+            while not stop.wait(0.01):
+                wx.CallAfter(check)
+
+        t = threading.Thread(target=poll, daemon=True)
+        t.start()
+        loop.Run()
+        stop.set()
+        t.join()
+        self.assertTrue(until(), "時間切れ: " + self.d.log_ctrl.GetValue())
 
     def idle(self):
         self.pump(lambda: not self.d._busy)
@@ -124,6 +137,17 @@ class TestGui(unittest.TestCase):
     def load(self, *names):
         self.d.add_files([self.fixture(n) for n in names])
         self.idle()
+
+    def test_choices_survive_busy_state(self):
+        """無効化でフォーカスが移ると、Windows では移った先のラジオボタンが選ばれてしまう。"""
+        d = self.d
+        radios = [w for w in d.GetChildren() if isinstance(w, wx.RadioButton)]
+        for focus in (d.b_run, d.lib_name, d.rb_merged, d.rb_none, d.cb_separate):
+            focus.SetFocus()
+            before = [w.GetValue() for w in radios]
+            self.load("LIB_NE555.zip")
+            d._on_clear(None)
+            self.assertEqual([w.GetValue() for w in radios], before)
 
     def test_import(self):
         self.load("LIB_LM358DR.zip")
